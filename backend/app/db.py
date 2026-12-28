@@ -2,8 +2,9 @@ import json
 import os
 import sqlite3
 from datetime import datetime
-from typing import List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
+from app.auth import hash_password
 from app.schemas import ComplaintRecord
 
 DB_PATH = os.getenv("EGRAM_DB_PATH", "data/egram.db")
@@ -18,6 +19,42 @@ def _get_conn() -> sqlite3.Connection:
 
 def init_db() -> None:
     with _get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                phone TEXT,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'citizen',
+                ward_number INTEGER DEFAULT 1,
+                target_group TEXT DEFAULT 'all',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # Safe migration for existing databases created before the phone column
+        cols = [
+            row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        ]
+        if "phone" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS otp_verifications (
+                destination TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                code TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (destination, channel)
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS complaints (
@@ -63,8 +100,185 @@ def init_db() -> None:
             )
             """
         )
+
+        # Seed default admin account if none exists
+        existing_admin = conn.execute(
+            "SELECT id FROM users WHERE email = ?", ("admin@egram.in",)
+        ).fetchone()
+        if not existing_admin:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    id, name, email, phone, password_hash, role,
+                    ward_number, target_group, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "USR-ADMIN1",
+                    "Panchayat Officer",
+                    "admin@egram.in",
+                    "9000000000",
+                    hash_password("admin123"),
+                    "admin",
+                    0,
+                    "all",
+                    1,
+                    datetime.utcnow().isoformat(),
+                ),
+            )
         conn.commit()
 
+
+# ---------------- OTP VERIFICATION ----------------
+
+def save_otp(destination: str, channel: str, code: str, expires_at: str) -> None:
+    init_db()
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO otp_verifications (destination, channel, code, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(destination, channel) DO UPDATE SET
+                code = excluded.code,
+                expires_at = excluded.expires_at,
+                created_at = excluded.created_at
+            """,
+            (
+                destination.strip().lower(),
+                channel.strip().lower(),
+                code.strip(),
+                expires_at,
+                datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+
+
+def verify_and_consume_otp(destination: str, channel: str, code: str) -> bool:
+    init_db()
+    dest = destination.strip().lower()
+    ch = channel.strip().lower()
+    with _get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT code, expires_at FROM otp_verifications
+            WHERE destination = ? AND channel = ?
+            """,
+            (dest, ch),
+        ).fetchone()
+        if not row:
+            return False
+        if row["code"] != code.strip():
+            return False
+        if datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
+            conn.execute(
+                "DELETE FROM otp_verifications WHERE destination = ? AND channel = ?",
+                (dest, ch),
+            )
+            conn.commit()
+            return False
+        conn.execute(
+            "DELETE FROM otp_verifications WHERE destination = ? AND channel = ?",
+            (dest, ch),
+        )
+        conn.commit()
+        return True
+
+
+# ---------------- USER AUTH & ACCESS CONTROL ----------------
+
+def create_user(
+    user_id: str,
+    name: str,
+    email: str,
+    phone: str,
+    password_hash: str,
+    role: str = "citizen",
+    ward_number: int = 1,
+    target_group: str = "all",
+) -> None:
+    init_db()
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (
+                id, name, email, phone, password_hash, role,
+                ward_number, target_group, is_active, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                name.strip(),
+                email.strip().lower(),
+                phone.strip(),
+                password_hash,
+                role,
+                ward_number,
+                target_group,
+                1,
+                datetime.utcnow().isoformat(),
+            ),
+        )
+        conn.commit()
+
+
+def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE email = ?", (email.strip().lower(),)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_user_by_phone(phone: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE phone = ?", (phone.strip(),)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_users() -> List[Dict[str, Any]]:
+    init_db()
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, name, email, phone, role, ward_number, target_group, is_active, created_at
+            FROM users
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            item["is_active"] = bool(item["is_active"])
+            result.append(item)
+        return result
+
+
+def set_user_access(user_id: str, is_active: bool) -> bool:
+    init_db()
+    with _get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE users SET is_active = ? WHERE id = ?",
+            (int(is_active), user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+# ---------------- COMPLAINTS ----------------
 
 def save_complaint(record: ComplaintRecord, embedding: np.ndarray) -> None:
     with _get_conn() as conn:
@@ -141,6 +355,8 @@ def update_complaint_status(
         return cur.rowcount > 0
 
 
+# ---------------- SCHEMES & NOTIFICATIONS ----------------
+
 def save_scheme_and_notify(
     scheme_id: str,
     title: str,
@@ -175,6 +391,46 @@ def save_scheme_and_notify(
             ),
         )
         conn.commit()
+
+
+def update_scheme(
+    scheme_id: str,
+    title: str,
+    target_group: str,
+    summary: str,
+    deadline: Optional[str],
+) -> bool:
+    with _get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE schemes
+            SET title = ?, target_group = ?, summary = ?, deadline = ?
+            WHERE id = ?
+            """,
+            (title, target_group, summary, deadline, scheme_id),
+        )
+        if cur.rowcount > 0:
+            conn.execute(
+                """
+                UPDATE notifications
+                SET target_group = ?, title = ?, body = ?
+                WHERE reference_id = ? AND notif_type = 'new_scheme'
+                """,
+                (target_group, f"New Scheme: {title}", summary, scheme_id),
+            )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def delete_scheme(scheme_id: str) -> bool:
+    with _get_conn() as conn:
+        cur = conn.execute("DELETE FROM schemes WHERE id = ?", (scheme_id,))
+        conn.execute(
+            "DELETE FROM notifications WHERE reference_id = ? AND notif_type = 'new_scheme'",
+            (scheme_id,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def create_complaint_notification(
