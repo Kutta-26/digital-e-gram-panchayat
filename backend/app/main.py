@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from app.schemas import (
     SchemeQuery,
@@ -20,6 +21,15 @@ from app.db import (
 )
 
 app = FastAPI(title="Digital E-Gram Panchayat API", version="0.4.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 rag = CustomRAGEngine()
 triage = ComplaintTriageEngine()
 
