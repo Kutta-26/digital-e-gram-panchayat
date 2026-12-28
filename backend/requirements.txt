@@ -1,0 +1,6 @@
+fastapi[standard]==0.168.5
+pydantic==2.14.4
+pymupdf
+numpy
+requests
+python-dotenv
