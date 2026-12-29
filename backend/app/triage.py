@@ -16,6 +16,7 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 EMBED_MODEL_NAME = os.getenv("EMBED_MODEL", "nomic-embed-text:latest")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 DUPLICATE_THRESHOLD = 0.82
+EMBED_DIM = 768  # Dimension for nomic-embed-text:latest
 
 
 class _LLMClassification(BaseModel):
@@ -33,15 +34,51 @@ class ComplaintTriageEngine:
         self.complaints, self.embeddings = load_all_complaints()
 
     def _embed_text(self, text: str) -> np.ndarray:
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/embed",
-            json={"model": EMBED_MODEL_NAME, "input": [text]},
-            timeout=120,
+        try:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/embed",
+                json={"model": EMBED_MODEL_NAME, "input": [text]},
+                timeout=10,
+            )
+            response.raise_for_status()
+            vec = np.array(response.json()["embeddings"][0], dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            return vec / (norm if norm > 0 else 1e-10)
+        except Exception as e:
+            print(f"Ollama unreachable for embedding, using zero vector: {e}")
+            return np.zeros(EMBED_DIM, dtype=np.float32)
+
+    def _fallback_classify(self, raw_text: str) -> _LLMClassification:
+        text = raw_text.lower()
+        if any(w in text for w in ["wire", "power", "electric", "light", "pole", "transformer"]):
+            category = Department.electricity
+        elif any(w in text for w in ["water", "pipe", "pump", "tank", "leak", "tap"]):
+            category = Department.water_supply
+        elif any(w in text for w in ["road", "pothole", "bridge", "street"]):
+            category = Department.roads_and_infrastructure
+        elif any(w in text for w in ["crop", "pest", "seed", "fertilizer", "irrigation", "farm"]):
+            category = Department.agriculture
+        elif any(w in text for w in ["garbage", "waste", "sewage", "drain", "toilet", "mosquito", "clinic", "health"]):
+            category = Department.health_and_sanitation
+        else:
+            category = Department.other
+
+        if any(w in text for w in ["live wire", "hazard", "emergency", "accident", "urgent", "no water"]):
+            urgency = UrgencyLevel.critical
+        elif any(w in text for w in ["broken", "blocked", "overflow", "leak", "major"]):
+            urgency = UrgencyLevel.high
+        else:
+            urgency = UrgencyLevel.medium
+
+        summary = raw_text.strip().replace("\n", " ")
+        if len(summary) > 120:
+            summary = summary[:117] + "..."
+
+        return _LLMClassification(
+            category=category,
+            urgency=urgency,
+            short_summary=summary or "Citizen complaint submitted",
         )
-        response.raise_for_status()
-        vec = np.array(response.json()["embeddings"][0], dtype=np.float32)
-        norm = np.linalg.norm(vec)
-        return vec / (norm if norm > 0 else 1e-10)
 
     def _classify_with_ollama(self, raw_text: str) -> _LLMClassification:
         system_prompt = (
@@ -63,29 +100,35 @@ class ComplaintTriageEngine:
             "- low: minor maintenance or general inquiry"
         )
 
-
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/chat",
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Complaint: {raw_text}"},
-                ],
-                "format": _LLMClassification.model_json_schema(),
-                "options": {"temperature": 0},
-                "stream": False,
-                "keep_alive": "1h",
-            },
-            timeout=300,
-        )
-        response.raise_for_status()
-        content = response.json()["message"]["content"]
-        return _LLMClassification.model_validate_json(content)
+        try:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/chat",
+                json={
+                    "model": OLLAMA_MODEL,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": f"Complaint: {raw_text}"},
+                    ],
+                    "format": _LLMClassification.model_json_schema(),
+                    "options": {"temperature": 0},
+                    "stream": False,
+                    "keep_alive": "1h",
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+            content = response.json()["message"]["content"]
+            return _LLMClassification.model_validate_json(content)
+        except Exception as e:
+            print(f"Ollama unreachable for classification, using fallback: {e}")
+            return self._fallback_classify(raw_text)
 
     def _find_duplicate(
         self, ward_number: int, new_vec: np.ndarray
     ) -> Tuple[bool, Optional[str]]:
+        if np.linalg.norm(new_vec) == 0:
+            return False, None
+
         best_score = -1.0
         best_id: Optional[str] = None
 
