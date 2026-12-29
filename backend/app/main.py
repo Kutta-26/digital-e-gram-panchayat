@@ -3,6 +3,7 @@ import re
 import uuid
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
+import requests
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -133,8 +134,11 @@ def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str,
 @app.on_event("startup")
 def startup_index():
     init_db()
-    count = rag.index_directory("data/schemes")
-    print(f"Indexed {count} scheme chunks from data/schemes")
+    try:
+        count = rag.index_directory("data/schemes")
+        print(f"Indexed {count} scheme chunks from data/schemes")
+    except requests.RequestException as exc:
+        print(f"Ollama unreachable, scheme indexing deferred: {exc}")
 
 
 @app.get("/health")

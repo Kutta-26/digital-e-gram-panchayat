@@ -66,8 +66,10 @@ class CustomRAGEngine:
         return len(self.chunks)
 
     def retrieve(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
-        if not self.chunks or self.embeddings is None:
+        if not self.chunks:
             return []
+        if self.embeddings is None:
+            self.embeddings = self._embed_texts([c["text"] for c in self.chunks])
         q_vec = self._embed_texts([query])[0]
         scores = np.dot(self.embeddings, q_vec)
         top_indices = np.argsort(scores)[::-1][:top_k]
