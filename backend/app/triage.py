@@ -51,24 +51,24 @@ class ComplaintTriageEngine:
     def _fallback_classify(self, raw_text: str) -> _LLMClassification:
         text = raw_text.lower()
         if any(w in text for w in ["wire", "power", "electric", "light", "pole", "transformer"]):
-            category = Department.electricity
+            category = "electricity"
         elif any(w in text for w in ["water", "pipe", "pump", "tank", "leak", "tap"]):
-            category = Department.water_supply
+            category = "water_supply"
         elif any(w in text for w in ["road", "pothole", "bridge", "street"]):
-            category = Department.roads_and_infrastructure
+            category = "roads_and_infrastructure"
         elif any(w in text for w in ["crop", "pest", "seed", "fertilizer", "irrigation", "farm"]):
-            category = Department.agriculture
+            category = "agriculture"
         elif any(w in text for w in ["garbage", "waste", "sewage", "drain", "toilet", "mosquito", "clinic", "health"]):
-            category = Department.health_and_sanitation
+            category = "health_and_sanitation"
         else:
-            category = Department.other
+            category = "other"
 
         if any(w in text for w in ["live wire", "hazard", "emergency", "accident", "urgent", "no water"]):
-            urgency = UrgencyLevel.critical
+            urgency = "critical"
         elif any(w in text for w in ["broken", "blocked", "overflow", "leak", "major"]):
-            urgency = UrgencyLevel.high
+            urgency = "high"
         else:
-            urgency = UrgencyLevel.medium
+            urgency = "medium"
 
         summary = raw_text.strip().replace("\n", " ")
         if len(summary) > 120:
