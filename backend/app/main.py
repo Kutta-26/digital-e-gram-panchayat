@@ -2,9 +2,9 @@ import random
 import re
 import uuid
 from datetime import datetime, timedelta
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 import requests
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from app.auth import create_access_token, decode_access_token, hash_password, verify_password
@@ -16,6 +16,7 @@ from app.schemas import (
 )
 from app.rag_engine import CustomRAGEngine
 from app.triage import ComplaintTriageEngine
+from app.notifications import notify_citizen_complaint_update
 from app.db import (
     init_db,
     save_otp,
@@ -92,7 +93,7 @@ class SchemePublishInput(BaseModel):
     deadline: Optional[str] = None
 
 
-# ---------------- AUTH HELPERS ----------------
+# ---------------- AUTH & NOTIFICATION HELPERS ----------------
 
 def _public_user(user: Dict[str, Any]) -> Dict[str, Any]:
     return {
@@ -106,6 +107,17 @@ def _public_user(user: Dict[str, Any]) -> Dict[str, Any]:
         "is_active": bool(user["is_active"]),
         "created_at": user["created_at"],
     }
+
+
+def _find_citizen_contact(citizen_name: str, ward_number: int) -> Tuple[Optional[str], Optional[str]]:
+    target = citizen_name.strip().lower()
+    fallback_match: Tuple[Optional[str], Optional[str]] = (None, None)
+    for u in list_users():
+        if u.get("name", "").strip().lower() == target:
+            if u.get("ward_number") == ward_number:
+                return u.get("email"), u.get("phone")
+            fallback_match = (u.get("email"), u.get("phone"))
+    return fallback_match
 
 
 def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
@@ -292,8 +304,20 @@ def ask_scheme(payload: SchemeQuery):
 # ---------------- COMPLAINTS ----------------
 
 @app.post("/complaints/submit", response_model=ComplaintRecord)
-def submit_complaint(payload: ComplaintInput):
-    return triage.process_complaint(payload)
+def submit_complaint(payload: ComplaintInput, background_tasks: BackgroundTasks):
+    record = triage.process_complaint(payload)
+    to_email, to_phone = _find_citizen_contact(record.citizen_name, record.ward_number)
+    background_tasks.add_task(
+        notify_citizen_complaint_update,
+        to_email=to_email,
+        to_phone=to_phone,
+        citizen_name=record.citizen_name,
+        complaint_id=record.id,
+        status=record.status,
+        category=str(record.category),
+        summary=record.short_summary,
+    )
+    return record
 
 
 @app.get("/complaints", response_model=List[ComplaintRecord])
@@ -305,6 +329,7 @@ def list_complaints():
 def respond_to_complaint(
     complaint_id: str,
     payload: StatusUpdate,
+    background_tasks: BackgroundTasks,
     _: Dict[str, Any] = Depends(require_admin),
 ):
     updated = update_complaint_status(
@@ -313,21 +338,35 @@ def respond_to_complaint(
     if not updated:
         raise HTTPException(status_code=404, detail="Complaint not found")
 
-    ward = None
+    target_complaint = None
     for c in triage.complaints:
         if c.id == complaint_id:
             c.status = payload.status
-            ward = c.ward_number
+            target_complaint = c
             break
 
-    if ward is not None:
+    if target_complaint is not None:
         create_complaint_notification(
             notif_id=f"NTF-{uuid.uuid4().hex[:6].upper()}",
-            ward_number=ward,
+            ward_number=target_complaint.ward_number,
             complaint_id=complaint_id,
             status=payload.status,
             official_response=payload.official_response,
             created_at=datetime.utcnow().isoformat(),
+        )
+        to_email, to_phone = _find_citizen_contact(
+            target_complaint.citizen_name, target_complaint.ward_number
+        )
+        background_tasks.add_task(
+            notify_citizen_complaint_update,
+            to_email=to_email,
+            to_phone=to_phone,
+            citizen_name=target_complaint.citizen_name,
+            complaint_id=complaint_id,
+            status=payload.status,
+            category=str(target_complaint.category),
+            summary=target_complaint.short_summary,
+            official_response=payload.official_response,
         )
 
     return {"id": complaint_id, "status": payload.status, "updated": True}
